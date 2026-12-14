@@ -1,7 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   DEFAULT_ANTIGRAVITY_PRO_SETTINGS,
-  PROVIDER_ID,
   antigravityProSettings,
   getBrainArtifactsRpc,
   getBrainSubagentsRpc,
@@ -16,18 +15,23 @@ export default function contribute(server: PluginServerContext) {
   let cachedSettings: AntigravityProSettings = { ...DEFAULT_ANTIGRAVITY_PRO_SETTINGS };
   const settingsStore = server.registerSettings(antigravityProSettings);
 
-  void settingsStore.read().then((state) => {
-    if (state.status === "ready") cachedSettings = state.values;
-  });
+  const settingsReady = settingsStore
+    .read()
+    .then((state) => {
+      if (state.status === "ready") cachedSettings = state.values;
+    })
+    .catch(() => undefined);
 
   const unsubscribeSettings = settingsStore.subscribe((state) => {
     if (state.status === "ready") cachedSettings = state.values;
   });
 
   const getSettings = () => cachedSettings;
+  const waitForSettings = () => settingsReady;
 
   const usageController = createSafeAntigravityUsageController({
     getSettings,
+    waitForSettings,
   });
 
   server.registerUsageSource(usageController.registration);
@@ -35,6 +39,7 @@ export default function contribute(server: PluginServerContext) {
   server.registerProvider(
     createAntigravityProProvider({
       getSettings,
+      waitForSettings,
       onTurnCompleted: () => usageController.notifyTurnCompleted(),
     }),
   );
@@ -47,8 +52,9 @@ export default function contribute(server: PluginServerContext) {
     return readBrainSubagentsForAgent(agentId);
   });
 
+  // Only handle built-in `antigravity` here; `antigravity-pro` already triggers `onTurnCompleted` directly.
   server.addHook("agent.turn.after", async ({ agent }) => {
-    if (agent.provider === PROVIDER_ID || agent.provider === "antigravity") {
+    if (agent.provider === "antigravity") {
       markAntigravityTurnCompleted();
       usageController.notifyTurnCompleted();
     }

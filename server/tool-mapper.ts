@@ -69,7 +69,7 @@ const UpdateStepsInputSchema = z.object({
   steps: z.array(
     z.object({
       title: z.string(),
-      status: z.enum(["pending", "in_progress", "done", "skipped", "failed"]),
+      status: z.enum(["pending", "in_progress", "done", "completed", "skipped", "failed"]),
     }),
   ),
 });
@@ -148,14 +148,13 @@ function stringifyOutput(output: JsonValue): string {
 
 function buildUnifiedDiffPreview(edits: ReadonlyArray<{ Target: string; Replacement: string }>): string {
   return edits
-    .map((pair, idx) => {
-      const removed = pair.Target.split("\n")
-        .map((line) => `- ${line}`)
-        .join("\n");
-      const added = pair.Replacement.split("\n")
-        .map((line) => `+ ${line}`)
-        .join("\n");
-      return `@@ hunk ${idx + 1} @@\n${removed}\n${added}`;
+    .map((pair) => {
+      const targetLines = pair.Target.length > 0 ? pair.Target.split("\n") : [];
+      const replacementLines = pair.Replacement.length > 0 ? pair.Replacement.split("\n") : [];
+      const removed = targetLines.map((line) => `-${line}`).join("\n");
+      const added = replacementLines.map((line) => `+${line}`).join("\n");
+      const body = [removed, added].filter(Boolean).join("\n");
+      return `@@ -1,${targetLines.length} +1,${replacementLines.length} @@\n${body}`;
     })
     .join("\n");
 }
@@ -164,6 +163,7 @@ function extractAcpDiffBlock(content: JsonValue | undefined): {
   path?: string;
   oldString?: string;
   newString?: string;
+  unifiedDiff?: string;
 } | null {
   if (!Array.isArray(content)) return null;
   const diffs: Array<z.infer<typeof AcpDiffContentBlockSchema>> = [];
@@ -181,8 +181,9 @@ function extractAcpDiffBlock(content: JsonValue | undefined): {
   }
   return {
     path: diffs[0]!.path,
-    oldString: diffs.map((d) => d.oldText ?? "").join("\n...\n"),
-    newString: diffs.map((d) => d.newText ?? "").join("\n...\n"),
+    unifiedDiff: buildUnifiedDiffPreview(
+      diffs.map((d) => ({ Target: d.oldText ?? "", Replacement: d.newText ?? "" })),
+    ),
   };
 }
 
@@ -244,9 +245,9 @@ export function mapAntigravityToolCall(
       const items = parsed.data.steps.map((step, index) => ({
         id: String(index),
         text: step.title,
-        completed: step.status === "done" || step.status === "skipped",
+        completed: step.status === "done" || step.status === "completed" || step.status === "skipped",
         status:
-          step.status === "done" || step.status === "skipped"
+          step.status === "done" || step.status === "completed" || step.status === "skipped"
             ? ("completed" as const)
             : step.status === "in_progress"
               ? ("in_progress" as const)
@@ -288,8 +289,8 @@ export function mapAntigravityToolCall(
     }
   }
 
-  // 5. `edit_file` -> Paseo native Edit Diff card
-  if (rawName === "edit_file") {
+  // 5. `edit_file` or ACP `kind === "edit" | "delete"` -> Paseo native Edit Diff card
+  if (rawName === "edit_file" || call.kind === "edit" || call.kind === "delete") {
     const input = EditFileInputSchema.safeParse(call.input);
     const acpDiff = extractAcpDiffBlock(call.content);
     if (input.success) {
@@ -300,13 +301,13 @@ export function mapAntigravityToolCall(
             ? [{ Target: input.data.Target, Replacement: input.data.Replacement }]
             : [];
       return {
-        displayName: "edit_file",
+        displayName: rawName === "edit_file" ? "edit_file" : rawName,
         detail: {
           type: "edit",
           filePath: input.data.Path,
           oldString: acpDiff?.oldString ?? (pairs.length === 1 ? pairs[0]!.Target : undefined),
           newString: acpDiff?.newString ?? (pairs.length === 1 ? pairs[0]!.Replacement : undefined),
-          unifiedDiff: pairs.length > 1 ? buildUnifiedDiffPreview(pairs) : undefined,
+          unifiedDiff: acpDiff?.unifiedDiff ?? (pairs.length > 1 ? buildUnifiedDiffPreview(pairs) : undefined),
         },
         mutatedFilePath: input.data.Path,
         artifactFeedbackRequest:
@@ -319,16 +320,18 @@ export function mapAntigravityToolCall(
         keepsTurnOpen: true,
       };
     }
-    if (acpDiff?.path) {
+    const fallbackPath = acpDiff?.path ?? call.locations[0];
+    if (fallbackPath) {
       return {
-        displayName: "edit_file",
+        displayName: rawName,
         detail: {
           type: "edit",
-          filePath: acpDiff.path,
-          oldString: acpDiff.oldString,
-          newString: acpDiff.newString,
+          filePath: fallbackPath,
+          oldString: acpDiff?.oldString,
+          newString: acpDiff?.newString,
+          unifiedDiff: acpDiff?.unifiedDiff,
         },
-        mutatedFilePath: acpDiff.path,
+        mutatedFilePath: fallbackPath,
         keepsTurnOpen: true,
       };
     }
@@ -353,6 +356,17 @@ export function mapAntigravityToolCall(
                 summary: input.data.ArtifactMetadata.Summary,
               }
             : undefined,
+        keepsTurnOpen: true,
+      };
+    }
+    if (call.locations[0]) {
+      return {
+        displayName: "write_file",
+        detail: {
+          type: "write",
+          filePath: call.locations[0],
+        },
+        mutatedFilePath: call.locations[0],
         keepsTurnOpen: true,
       };
     }

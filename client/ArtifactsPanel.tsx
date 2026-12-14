@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { PROVIDER_ID, getBrainArtifactsRpc, type BrainArtifact } from "../shared/contracts";
 
@@ -30,6 +30,11 @@ export function ArtifactsPanel({ theme, layout, params }: PluginAgentPanelProps)
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [feedbackText, setFeedbackText] = useState("");
+
+  useEffect(() => {
+    setSelectedName(null);
+    setFeedbackText("");
+  }, [targetAgentId]);
 
   const isAntigravity = provider === PROVIDER_ID || provider === "antigravity";
 
@@ -268,8 +273,12 @@ export function ArtifactsPanel({ theme, layout, params }: PluginAgentPanelProps)
                       : `Regarding [${selectedArtifact.name}](file://${selectedArtifact.path}): `;
                     if (target) {
                       target.insertText(note);
-                      await target.focus();
                       setFeedbackText("");
+                      try {
+                        await target.focus();
+                      } catch {
+                        // Ignore focus errors when composer is hidden or on compact screens.
+                      }
                     } else {
                       toast.error("Composer is not mounted for this agent");
                     }

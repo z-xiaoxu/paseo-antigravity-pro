@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export type FileBeforeState =
@@ -8,17 +8,27 @@ export type FileBeforeState =
 const MAX_SNAPSHOT_BYTES_PER_FILE = 4 * 1024 * 1024;
 const MAX_TRACKED_TURNS = 40;
 
+function isInsideWorkspace(targetPath: string, workspaceRoot: string): boolean {
+  const rel = path.relative(workspaceRoot, targetPath);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 /**
- * Tracks pre-edit file contents keyed by 1-based user turn index so `session.revert`
- * with `scope: "files" | "both"` can cleanly roll back disk edits made during or after
- * the target user turn without polluting the workspace's Git index or stash.
+ * Tracks pre-edit workspace file contents in memory keyed by 1-based user turn index so
+ * `session.revert` with `scope: "files" | "both"` can cleanly roll back disk edits made during
+ * or after the target user turn without polluting the workspace's Git index or stash.
  */
 export class TurnFileSnapshotStore {
   private readonly snapshotsByTurn = new Map<number, Map<string, FileBeforeState>>();
+  private readonly inFlightCaptures = new Set<string>();
 
   async captureBeforeWrite(turnIndex: number, rawPath: string, cwd: string): Promise<void> {
-    if (turnIndex <= 0 || !rawPath.trim()) return;
-    const resolved = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(cwd, rawPath);
+    if (turnIndex <= 0 || !rawPath.trim() || !cwd.trim()) return;
+    const workspaceRoot = path.resolve(cwd);
+    const resolved = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(workspaceRoot, rawPath);
+
+    // Never snapshot or revert files outside the active workspace (e.g. brain artifacts or system files).
+    if (!isInsideWorkspace(resolved, workspaceRoot)) return;
 
     let turnMap = this.snapshotsByTurn.get(turnIndex);
     if (!turnMap) {
@@ -26,25 +36,31 @@ export class TurnFileSnapshotStore {
       this.snapshotsByTurn.set(turnIndex, turnMap);
       this.pruneOldestTurns();
     }
-    if (turnMap.has(resolved)) {
+    const captureKey = `${turnIndex}:${resolved}`;
+    if (turnMap.has(resolved) || this.inFlightCaptures.has(captureKey)) {
       return;
     }
 
+    this.inFlightCaptures.add(captureKey);
     try {
-      const info = await stat(resolved);
-      if (!info.isFile()) return;
+      const info = await lstat(resolved);
+      if (info.isSymbolicLink() || !info.isFile()) return;
       if (info.size > MAX_SNAPSHOT_BYTES_PER_FILE) return;
       const content = await readFile(resolved);
-      turnMap.set(resolved, { existed: true, content });
+      if (!turnMap.has(resolved)) {
+        turnMap.set(resolved, { existed: true, content });
+      }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !turnMap.has(resolved)) {
         turnMap.set(resolved, { existed: false });
       }
+    } finally {
+      this.inFlightCaptures.delete(captureKey);
     }
   }
 
   /**
-   * Restores every file touched in turns >= `fromTurnIndex` back to its state immediately
+   * Restores every workspace file touched in turns >= `fromTurnIndex` back to its state immediately
    * before its earliest modification in `[fromTurnIndex, +inf)`.
    */
   async restoreFromTurn(fromTurnIndex: number): Promise<string[]> {

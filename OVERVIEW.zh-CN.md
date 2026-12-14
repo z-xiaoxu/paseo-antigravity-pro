@@ -24,5 +24,5 @@ Antigravity Pro 将 Paseo 直接连接到官方 Antigravity CLI（`agy`），提
 - 展示单轮输入/输出 Token、上下文窗口占用率及订阅等级。
 - 提供 `AGY Artifacts`（支持评审回复与一键 `Approve & Proceed`）、`AGY Subagents` 侧边栏面板和 `/artifact` 斜杠命令，以纯本地只读方式读取 `~/.gemini/antigravity-cli/brain/`，同时兼容 `antigravity-pro` 与内置 `antigravity` 会话。
 - 数据流向与网络访问：会话提示词、图片附件、工作区上下文及工具执行结果会通过本机 `agy acp` 进程发送至你所登录的 Google Antigravity 服务；额度查询通过同一 CLI 执行 `agy -p /usage --output-format json`。插件不直接读取 OAuth 凭证文件，也不直连任何未公开 Google 接口。
-- 本机磁盘读写：只读读取 `~/.paseo/config.json`（用于继承 `agy` 命令与环境变量）及 `~/.gemini/antigravity-cli/brain/`（用于面板展示）；仅在 Paseo 插件数据目录（`~/.paseo/plugin-data/paseo-antigravity-pro/`）下写入限流额度缓存（`0600` 权限）和回合前文件快照。
+- 本机磁盘读写：只读读取 `~/.paseo/config.json`（用于继承 `agy` 命令与环境变量）及 `~/.gemini/antigravity-cli/brain/`（用于面板展示）；仅在 Paseo 插件数据目录（`~/.paseo/plugin-data/paseo-antigravity-pro/`）下写入限流额度缓存（`0600` 权限）。用于文件回滚的修改前快照仅保存在当前会话内存中，且严格限定在会话工作区目录内。
 - 软件更新：仅当用户在 Paseo 中主动点击更新操作时才会执行 `agy update`，插件不会在激活、连接检测或后台自动下载更新。

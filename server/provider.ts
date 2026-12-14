@@ -148,6 +148,7 @@ interface AcpPermissionOption {
 
 interface PendingPermission {
   turnId?: string;
+  callId: string;
   options: AcpPermissionOption[];
   resolve: (result: unknown) => void;
 }
@@ -392,6 +393,8 @@ class AntigravitySessionRuntime {
   private initialCommandsWaiter: (() => void) | null = null;
   private receivedInitialCommands = false;
   private closed = false;
+  private runtimeFailed = false;
+  private lastMetricsPublished = false;
 
   constructor(
     private readonly boundarySessionId: string,
@@ -480,30 +483,51 @@ class AntigravitySessionRuntime {
   }
 
   async configure(changes: ProviderConfigChanges): Promise<void> {
+    const settings = this.getSettings();
     let needsProcessRestart = false;
+    const prevSandbox = this.sandboxEnabled;
+    const prevEagerMcp = this.eagerMcpEnabled;
     const nextProviderOpts = { ...(changes.providerOptions ?? changes.settings ?? {}) };
 
-    if ("sandbox" in nextProviderOpts && typeof nextProviderOpts.sandbox === "boolean") {
-      if (nextProviderOpts.sandbox !== this.sandboxEnabled) {
+    if ("sandbox" in nextProviderOpts) {
+      const nextSandbox =
+        nextProviderOpts.sandbox === null
+          ? settings.defaultSandbox
+          : typeof nextProviderOpts.sandbox === "boolean"
+            ? nextProviderOpts.sandbox
+            : this.sandboxEnabled;
+      if (nextSandbox !== this.sandboxEnabled) {
         if (this.activeTurn) {
           throw new Error("Finish or stop the current turn before toggling Sandbox.");
         }
-        this.sandboxEnabled = nextProviderOpts.sandbox;
+        this.sandboxEnabled = nextSandbox;
         needsProcessRestart = true;
       }
     }
-    if ("eager_mcp" in nextProviderOpts && typeof nextProviderOpts.eager_mcp === "boolean") {
-      if (nextProviderOpts.eager_mcp !== this.eagerMcpEnabled) {
+    if ("eager_mcp" in nextProviderOpts) {
+      const nextEagerMcp =
+        nextProviderOpts.eager_mcp === null
+          ? false
+          : typeof nextProviderOpts.eager_mcp === "boolean"
+            ? nextProviderOpts.eager_mcp
+            : this.eagerMcpEnabled;
+      if (nextEagerMcp !== this.eagerMcpEnabled) {
         if (this.activeTurn) {
           throw new Error("Finish or stop the current turn before toggling Eager MCP.");
         }
-        this.eagerMcpEnabled = nextProviderOpts.eager_mcp;
+        this.eagerMcpEnabled = nextEagerMcp;
         needsProcessRestart = true;
       }
     }
 
     if (needsProcessRestart && this.nativeSessionId) {
-      await this.restartBackendKeepingSession();
+      try {
+        await this.restartBackendKeepingSession();
+      } catch (err) {
+        this.sandboxEnabled = prevSandbox;
+        this.eagerMcpEnabled = prevEagerMcp;
+        throw err;
+      }
     }
 
     if (changes.model !== undefined && changes.model !== null) {
@@ -517,6 +541,7 @@ class AntigravitySessionRuntime {
     }
 
     this.publishConfigState();
+    this.publishSessionMetrics();
   }
 
   async prompt(input: Extract<ProviderInput, { type: "session.prompt" }>): Promise<void> {
@@ -527,8 +552,21 @@ class AntigravitySessionRuntime {
     const { blocks, echoText } = parsePromptBlocks(input.prompt);
 
     // Live Turn Steering (`agy 1.5.0+` supports steering a running turn via `session/prompt`)
-    if (input.prompt.delivery === "steer" && this.activeTurn && !this.activeTurn.cancelling) {
+    if (input.prompt.delivery === "steer") {
+      if (!this.activeTurn || this.activeTurn.cancelling) {
+        this.emit({
+          type: "session.prompt_result",
+          sessionId: this.boundarySessionId,
+          clientMessageId: input.prompt.clientMessageId,
+          result: { type: "failed", error: { message: "No active turn to steer" } },
+        });
+        return;
+      }
       const steerTurn = this.activeTurn;
+      if (input.prompt.clearPendingPermissions) {
+        this.cancelPendingPermissions();
+      }
+      this.fallbackChunkIds.clear();
       this.emit({
         type: "timeline.item",
         sessionId: this.boundarySessionId,
@@ -550,9 +588,10 @@ class AntigravitySessionRuntime {
       return;
     }
 
-    if (this.activeTurn) {
+    const active = this.activeTurn;
+    if (active) {
       await this.interrupt();
-      await this.activeTurn.settled;
+      await active.settled;
     }
 
     this.replayMode = null;
@@ -675,6 +714,10 @@ class AntigravitySessionRuntime {
     if (this.activeTurn?.turnId === activeTurn.turnId) {
       this.activeTurn = null;
     }
+    if (this.closed || this.runtimeFailed) {
+      activeTurn.resolveSettled();
+      return;
+    }
 
     if (activeTurn.lastError) {
       this.closeDanglingToolItems(activeTurn.cancelling ? "canceled" : "failed");
@@ -714,13 +757,9 @@ class AntigravitySessionRuntime {
     if (this.activeTurn) {
       this.activeTurn.cancelling = true;
     }
-    try {
-      await this.rpc.request("session/cancel", { sessionId: this.nativeSessionId }, 3000);
-    } catch {
-      // Ignore cancel timeout if session already settled.
-    } finally {
-      this.cancelPendingPermissions();
-    }
+    // ACP `session/cancel` is a JSON-RPC notification (no response); cancel pending permissions immediately.
+    this.rpc.notify("session/cancel", { sessionId: this.nativeSessionId });
+    this.cancelPendingPermissions();
   }
 
   respondToPermission(permissionId: string, response: ProviderPermissionResponse): void {
@@ -755,47 +794,40 @@ class AntigravitySessionRuntime {
   }
 
   async revert(input: Extract<ProviderInput, { type: "session.revert" }>): Promise<void> {
-    if (!this.rpc || !this.nativeSessionId) {
+    if (!this.rpc || !this.rpc.isUsable() || !this.nativeSessionId) {
       throw new Error("Antigravity session is not ready for rewind");
     }
     const token = RevertTokenSchema.parse(input.token);
 
-    if (this.activeTurn) {
+    const active = this.activeTurn;
+    if (active) {
       await this.interrupt();
-      await this.activeTurn.settled;
+      await active.settled;
     }
 
-    // 1. Revert workspace files if requested (`files` or `both`)
-    if (input.scope === "files" || input.scope === "both") {
-      const restored = await this.fileSnapshots.restoreFromTurn(token.turnIndex);
-      if (input.scope === "files" && restored.length > 0) {
-        this.emit({
-          type: "session.notice",
-          sessionId: this.boundarySessionId,
-          notice: {
-            id: `rewind-files-${Date.now()}`,
-            severity: "info",
-            title: `Reverted ${restored.length} modified file(s)`,
-          },
-        });
-      }
-    }
-
-    // 2. Revert conversation via `session/fork` + `_meta.jetbrains.air.fork` (or `session/new` for turn 1)
+    // 1. Revert conversation FIRST via `session/fork` so workspace files are never mutated if fork fails.
     if (input.scope === "conversation" || input.scope === "both") {
+      if (token.forkAfterMessageId === null && token.turnIndex > 1) {
+        throw new Error(
+          "Cannot rewind conversation to this turn because no prior Antigravity step messageId was recorded (requires agy 1.5.28+).",
+        );
+      }
+
+      const currentDerived = deriveStateFromConfigOptions(this.configOptions, this.autoAccept, {});
       const settings = this.getSettings();
       const baseMeta = this.buildAntigravitySessionMeta(this.sessionConfig.systemPrompt, settings) ?? {};
       let nextNativeId: string;
+      let nextResp: Record<string, unknown>;
 
       if (token.forkAfterMessageId === null) {
-        const fresh = await this.rpc.request<Record<string, unknown>>("session/new", {
+        nextResp = await this.rpc.request<Record<string, unknown>>("session/new", {
           cwd: this.sessionConfig.cwd,
           mcpServers: this.acpMcpServers,
           ...(Object.keys(baseMeta).length > 0 ? { _meta: baseMeta } : {}),
         });
-        nextNativeId = String(fresh.sessionId);
+        nextNativeId = String(nextResp.sessionId);
       } else {
-        const forked = await this.rpc.request<Record<string, unknown>>("session/fork", {
+        nextResp = await this.rpc.request<Record<string, unknown>>("session/fork", {
           sessionId: this.nativeSessionId,
           cwd: this.sessionConfig.cwd,
           mcpServers: this.acpMcpServers,
@@ -810,12 +842,25 @@ class AntigravitySessionRuntime {
             },
           },
         });
-        nextNativeId = String(forked.sessionId);
+        nextNativeId = String(nextResp.sessionId);
       }
 
       const oldNativeId = this.nativeSessionId;
       this.nativeSessionId = nextNativeId;
+      this.configOptions = parseConfigOptions(nextResp.configOptions);
+      this.userTurnIndex = Math.max(0, token.turnIndex - 1);
+      this.lastStepMessageId = token.forkAfterMessageId;
+      this.chunkTexts.clear();
+      this.fallbackChunkIds.clear();
+      this.toolSnapshots.clear();
       trackNativeAntigravitySession(this.boundarySessionId, nextNativeId, this.sessionConfig.cwd);
+
+      await this.applyInitialSessionConfig({
+        ...this.sessionConfig,
+        model: currentDerived.model ?? this.sessionConfig.model,
+        mode: currentDerived.mode ?? this.sessionConfig.mode,
+        thinkingOption: currentDerived.thinkingOption ?? this.sessionConfig.thinkingOption,
+      });
 
       await this.rpc.request("session/close", { sessionId: oldNativeId }, 1500).catch(() => undefined);
 
@@ -825,6 +870,23 @@ class AntigravitySessionRuntime {
         sessionId: this.boundarySessionId,
         persistence: encodePersistence(nextNativeId),
       });
+      this.publishConfigState();
+    }
+
+    // 2. Revert workspace files if requested (`files` or `both`)
+    if (input.scope === "files" || input.scope === "both") {
+      const restored = await this.fileSnapshots.restoreFromTurn(token.turnIndex);
+      if (input.scope === "files" && restored.length > 0) {
+        this.emit({
+          type: "session.notice",
+          sessionId: this.boundarySessionId,
+          notice: {
+            id: `rewind-files-${Date.now()}`,
+            severity: "info",
+            title: `Reverted ${restored.length} modified file(s)`,
+          },
+        });
+      }
     }
   }
 
@@ -848,6 +910,9 @@ class AntigravitySessionRuntime {
       preferredPath: settings.agyPath,
       extraEnv: config.env,
     });
+    if (this.closed) {
+      throw new Error("Antigravity session closed before launch");
+    }
 
     const args = [...resolved.prefixArgs, "acp"];
     if (this.sandboxEnabled) {
@@ -859,6 +924,7 @@ class AntigravitySessionRuntime {
       ? [...config.wrap.slice(1), resolved.binary, ...args]
       : args;
 
+    this.runtimeFailed = false;
     this.rpc = AgyAcpRpcProcess.spawn({
       command,
       args: finalArgs,
@@ -869,6 +935,7 @@ class AntigravitySessionRuntime {
         onRequest: (method, params) => this.handleServerRequest(method, params),
         onClose: (err) => {
           if (this.closed) return;
+          this.runtimeFailed = true;
           this.rpc = null;
           this.cancelPendingPermissions();
           this.emit({
@@ -900,6 +967,7 @@ class AntigravitySessionRuntime {
   private async restartBackendKeepingSession(): Promise<void> {
     const savedId = this.nativeSessionId;
     if (!savedId) return;
+    const currentDerived = deriveStateFromConfigOptions(this.configOptions, this.autoAccept, {});
     const prevRpc = this.rpc;
     this.rpc = null;
     if (prevRpc) {
@@ -911,15 +979,29 @@ class AntigravitySessionRuntime {
     const settings = this.getSettings();
     const meta = this.buildAntigravitySessionMeta(this.sessionConfig.systemPrompt, settings);
     this.replayMode = "skip";
-    const resp = await this.rpc!.request<Record<string, unknown>>("session/load", {
-      sessionId: savedId,
-      cwd: this.sessionConfig.cwd,
-      mcpServers: this.acpMcpServers,
-      ...(meta ? { _meta: meta } : {}),
-    });
-    await this.rpc!.drainNotifications();
-    this.replayMode = null;
-    this.configOptions = parseConfigOptions(resp.configOptions);
+    try {
+      const resp = await this.rpc!.request<Record<string, unknown>>("session/load", {
+        sessionId: savedId,
+        cwd: this.sessionConfig.cwd,
+        mcpServers: this.acpMcpServers,
+        ...(meta ? { _meta: meta } : {}),
+      });
+      await this.rpc!.drainNotifications();
+      this.configOptions = parseConfigOptions(resp.configOptions);
+      await this.applyInitialSessionConfig({
+        ...this.sessionConfig,
+        model: currentDerived.model ?? this.sessionConfig.model,
+        mode: currentDerived.mode ?? this.sessionConfig.mode,
+        thinkingOption: currentDerived.thinkingOption ?? this.sessionConfig.thinkingOption,
+      });
+    } catch (err) {
+      const nextRpc = this.rpc as AgyAcpRpcProcess | null;
+      await nextRpc?.close().catch(() => undefined);
+      this.rpc = null;
+      throw err;
+    } finally {
+      this.replayMode = null;
+    }
   }
 
   private buildAntigravitySessionMeta(
@@ -1043,7 +1125,8 @@ class AntigravitySessionRuntime {
     if (this.sandboxEnabled) {
       metrics.push({ label: "Sandbox", value: "On", tone: "ok" });
     }
-    if (metrics.length > 0) {
+    if (metrics.length > 0 || this.lastMetricsPublished) {
+      this.lastMetricsPublished = metrics.length > 0;
       this.emit({
         type: "session.metrics",
         sessionId: this.boundarySessionId,
@@ -1100,22 +1183,13 @@ class AntigravitySessionRuntime {
       return [];
     });
 
-    if (this.autoAccept) {
-      const allowOnce =
-        options.find((o) => o.kind === "allow_once") ??
-        options.find((o) => o.kind.startsWith("allow"));
-      if (allowOnce) {
-        return { outcome: { outcome: "selected", optionId: allowOnce.optionId } };
-      }
-    }
-
     const toolCall = (typeof req.toolCall === "object" && req.toolCall !== null
       ? req.toolCall
       : {}) as Record<string, unknown>;
     const callId = typeof toolCall.toolCallId === "string" ? toolCall.toolCallId : `perm-${Date.now()}`;
     const snapshot = this.mergeAndRememberToolSnapshot(callId, toolCall);
 
-    // Pre-snapshot file before approving an edit/write permission!
+    // Pre-snapshot file BEFORE approving (including in `full-access` mode) so rewind has exact pre-edit bytes!
     const mapped = mapAntigravityToolCall(snapshot, this.mcpServerNames);
     if (mapped.mutatedFilePath) {
       await this.fileSnapshots.captureBeforeWrite(
@@ -1123,6 +1197,18 @@ class AntigravitySessionRuntime {
         mapped.mutatedFilePath,
         this.sessionConfig.cwd,
       );
+    }
+
+    const isPlanFeedback = mapped.artifactFeedbackRequest !== undefined;
+    const isQuestion = mapped.askedQuestions !== undefined;
+
+    if (this.autoAccept && !isPlanFeedback && !isQuestion) {
+      const allowOnce =
+        options.find((o) => o.kind === "allow_once") ??
+        options.find((o) => o.kind.startsWith("allow"));
+      if (allowOnce) {
+        return { outcome: { outcome: "selected", optionId: allowOnce.optionId } };
+      }
     }
 
     // Surface `_meta.antigravity.autoReview` escalation reason when available
@@ -1140,12 +1226,11 @@ class AntigravitySessionRuntime {
     }
 
     const permissionId = `permission:${callId}:${Date.now()}`;
-    const isPlanFeedback = mapped.artifactFeedbackRequest !== undefined;
-    const isQuestion = mapped.askedQuestions !== undefined;
 
     return new Promise((resolve) => {
       this.pendingPermissions.set(permissionId, {
         turnId: this.activeTurn?.turnId,
+        callId,
         options,
         resolve,
       });
@@ -1156,7 +1241,7 @@ class AntigravitySessionRuntime {
         request: {
           id: permissionId,
           name: mapped.displayName,
-          kind: isPlanFeedback ? "plan" : isQuestion ? "question" : "tool",
+          kind: isPlanFeedback ? "plan" : "tool",
           title: snapshot.title || mapped.displayName,
           description: mapped.artifactFeedbackRequest?.summary ?? description,
           input:
@@ -1186,6 +1271,23 @@ class AntigravitySessionRuntime {
     if (this.replayMode) {
       this.lastReplayEventAt = performance.now();
       if (this.replayMode === "skip") {
+        // Still track turn index and step-keyed `messageId` silently so subsequent Rewind tokens stay accurate.
+        if (kind === "user_message_chunk") {
+          const rawMsgId = typeof update.messageId === "string" && update.messageId ? update.messageId : undefined;
+          const id = this.resolveChunkTimelineId(kind, rawMsgId);
+          if (this.activeReplayedUserChunkKey !== id) {
+            this.activeReplayedUserChunkKey = id;
+            this.userTurnIndex += 1;
+          }
+          return;
+        }
+        if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+          this.activeReplayedUserChunkKey = null;
+          if (typeof update.messageId === "string" && update.messageId) {
+            this.lastStepMessageId = update.messageId;
+          }
+          return;
+        }
         if (
           kind === "available_commands_update" ||
           kind === "current_mode_update" ||
@@ -1365,6 +1467,11 @@ class AntigravitySessionRuntime {
 
     const snapshot = this.mergeAndRememberToolSnapshot(callId, update);
     const mapped = mapAntigravityToolCall(snapshot, this.mcpServerNames);
+
+    // Clear any lingering permission card once the agent marks this tool call completed or failed.
+    if (snapshot.status === "completed" || snapshot.status === "failed") {
+      this.cancelPendingPermissionsForCall(callId);
+    }
 
     // Capture pre-edit file snapshot before an active turn mutates the file
     if (
@@ -1553,6 +1660,10 @@ class AntigravitySessionRuntime {
   private closeDanglingToolItems(finalState: "completed" | "canceled" | "failed"): void {
     for (const [id, snap] of this.toolSnapshots) {
       if (snap.status !== "pending" && snap.status !== "in_progress") continue;
+      const mappedCheck = mapAntigravityToolCall(snap, this.mcpServerNames);
+      if (finalState === "completed" && !mappedCheck.keepsTurnOpen) {
+        continue;
+      }
       const nextStatus = finalState === "completed" ? "completed" : "failed";
       const updated: RawAcpToolSnapshot = { ...snap, status: nextStatus };
       this.toolSnapshots.set(id, updated);
@@ -1606,6 +1717,19 @@ class AntigravitySessionRuntime {
     this.pendingPermissions.clear();
   }
 
+  private cancelPendingPermissionsForCall(callId: string): void {
+    for (const [permissionId, pending] of this.pendingPermissions) {
+      if (pending.callId !== callId) continue;
+      this.pendingPermissions.delete(permissionId);
+      pending.resolve({ outcome: { outcome: "cancelled" } });
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.boundarySessionId,
+        permissionId,
+      });
+    }
+  }
+
   private async waitForInitialCommands(timeoutMs: number): Promise<void> {
     if (this.receivedInitialCommands) return;
     await new Promise<void>((resolve) => {
@@ -1639,6 +1763,9 @@ async function discoverCatalogOnce(options: {
     launch: options.launch,
     preferredPath: options.settings.agyPath,
   });
+  if (options.signal.aborted) {
+    throw new Error("Catalog discovery aborted");
+  }
   const rpc = AgyAcpRpcProcess.spawn({
     command: resolved.binary,
     args: [...resolved.prefixArgs, "acp"],
@@ -1661,10 +1788,7 @@ async function discoverCatalogOnce(options: {
       "initialize",
       {
         protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: true, writeTextFile: true },
-          terminal: true,
-        },
+        clientCapabilities: {},
         clientInfo: options.clientInfo,
       },
       15_000,
@@ -1737,6 +1861,9 @@ async function listSessionsOnce(options: {
     launch: options.launch,
     preferredPath: options.settings.agyPath,
   });
+  if (options.signal.aborted) {
+    return [];
+  }
   const rpc = AgyAcpRpcProcess.spawn({
     command: resolved.binary,
     args: [...resolved.prefixArgs, "acp"],
@@ -1759,10 +1886,7 @@ async function listSessionsOnce(options: {
       "initialize",
       {
         protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: true, writeTextFile: true },
-          terminal: true,
-        },
+        clientCapabilities: {},
         clientInfo: options.clientInfo,
       },
       15_000,
@@ -1805,8 +1929,10 @@ async function listSessionsOnce(options: {
 
 export function createAntigravityProProvider(options: {
   getSettings: () => AntigravityProSettings;
+  waitForSettings?: () => Promise<void>;
   onTurnCompleted?: () => void;
 }): ProviderRegistration {
+  const waitForSettings = options.waitForSettings ?? (() => Promise.resolve());
   return {
     id: PROVIDER_ID,
     label: "Antigravity Pro",
@@ -1819,6 +1945,7 @@ export function createAntigravityProProvider(options: {
     docsUrl: "https://antigravity.google/docs/getting-started",
 
     async getCatalogCacheKey(catalogOptions) {
+      await waitForSettings();
       const resolved = await resolveAgyRuntime({
         launch: catalogOptions.launch,
         preferredPath: options.getSettings().agyPath,
@@ -1834,6 +1961,7 @@ export function createAntigravityProProvider(options: {
       installUrl: "https://antigravity.google/docs/getting-started?tab=cli",
       updateUrl: "https://antigravity.google/docs/changelog",
       async inspect({ launch, signal }) {
+        await waitForSettings();
         try {
           const resolved = await resolveAgyRuntime({
             launch,
@@ -1846,6 +1974,7 @@ export function createAntigravityProProvider(options: {
         }
       },
       async update({ launch, signal, report }) {
+        await waitForSettings();
         const resolved = await resolveAgyRuntime({
           launch,
           preferredPath: options.getSettings().agyPath,
@@ -1883,6 +2012,7 @@ export function createAntigravityProProvider(options: {
     },
 
     async status({ launch }) {
+      await waitForSettings();
       try {
         const resolved = await resolveAgyRuntime({
           launch,
@@ -1916,6 +2046,7 @@ export function createAntigravityProProvider(options: {
     },
 
     async connect(request): Promise<ProviderConnection> {
+      await waitForSettings();
       if (!request.versions.includes(PROVIDER_PROTOCOL_VERSION)) {
         throw new Error(`Antigravity Pro requires Paseo provider protocol v${PROVIDER_PROTOCOL_VERSION}`);
       }

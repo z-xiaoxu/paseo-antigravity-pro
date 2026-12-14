@@ -7,8 +7,9 @@ import {
   SettingsSection,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
+import { useEffect, useRef, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
-import { antigravityProSettings } from "../shared/contracts";
+import { antigravityProSettings, type AntigravityProSettings } from "../shared/contracts";
 
 const REFRESH_OPTIONS = [
   { label: "5 minutes", value: "5" },
@@ -20,6 +21,35 @@ const REFRESH_OPTIONS = [
 
 export function AntigravityProSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(antigravityProSettings);
+  const readyValues = settings.status === "ready" ? settings.values : null;
+  const readyRevision = settings.status === "ready" ? settings.revision : "";
+
+  const [agyPathDraft, setAgyPathDraft] = useState("");
+  const [eagerMcpDraft, setEagerMcpDraft] = useState("");
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestRef = useRef<{
+    values: AntigravityProSettings | null;
+    revision: string;
+    save: typeof settings.save;
+  }>({ values: readyValues, revision: readyRevision, save: settings.save });
+
+  latestRef.current = {
+    values: readyValues,
+    revision: readyRevision,
+    save: settings.save,
+  };
+
+  useEffect(() => {
+    if (!readyValues) return;
+    setAgyPathDraft(readyValues.agyPath);
+    setEagerMcpDraft(readyValues.eagerMcpServers);
+  }, [readyValues?.agyPath, readyValues?.eagerMcpServers]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
 
   if (settings.status === "loading") {
     return <Loading />;
@@ -46,6 +76,16 @@ export function AntigravityProSettingsScreen({ theme, layout }: PluginSurfacePro
   const revision = settings.revision;
   const refreshStr = String(current.usageRefreshMinutes || 10);
 
+  const scheduleTextSave = (patch: Partial<AntigravityProSettings>) => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      debounceRef.current = null;
+      const latest = latestRef.current;
+      if (!latest.values) return;
+      void latest.save({ ...latest.values, ...patch }, latest.revision);
+    }, 450);
+  };
+
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -54,6 +94,22 @@ export function AntigravityProSettingsScreen({ theme, layout }: PluginSurfacePro
         gap: 20,
       }}
     >
+      {settings.saveError ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+            Failed to save settings: {settings.saveError}
+          </Text>
+        </View>
+      ) : null}
+
       <SettingsSection
         title="Antigravity CLI Runtime"
         info={
@@ -67,9 +123,10 @@ export function AntigravityProSettingsScreen({ theme, layout }: PluginSurfacePro
             label="Custom agy executable path"
             hint="Leave empty to auto-detect from PATH, ~/.local/bin/agy, or Paseo config.json"
             placeholder="/home/user/.local/bin/agy"
-            initialValue={current.agyPath}
+            initialValue={agyPathDraft}
             onChangeText={(text) => {
-              void settings.save({ ...current, agyPath: text.trim() }, revision);
+              setAgyPathDraft(text);
+              scheduleTextSave({ agyPath: text.trim() });
             }}
           />
           <SettingsSwitch
@@ -84,9 +141,10 @@ export function AntigravityProSettingsScreen({ theme, layout }: PluginSurfacePro
             label="Eager MCP servers"
             hint="Comma-separated MCP server names to pre-load schemas eagerly instead of lazy call_mcp_tool"
             placeholder="paseo"
-            initialValue={current.eagerMcpServers}
+            initialValue={eagerMcpDraft}
             onChangeText={(text) => {
-              void settings.save({ ...current, eagerMcpServers: text }, revision);
+              setEagerMcpDraft(text);
+              scheduleTextSave({ eagerMcpServers: text.trim() });
             }}
           />
         </SettingsCard>

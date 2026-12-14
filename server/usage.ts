@@ -173,6 +173,7 @@ export interface SafeUsageController {
  */
 export function createSafeAntigravityUsageController(options: {
   getSettings: () => AntigravityProSettings;
+  waitForSettings?: () => Promise<void>;
   cacheFilePath?: string;
   now?: () => number;
   jitterMs?: () => number;
@@ -181,6 +182,7 @@ export function createSafeAntigravityUsageController(options: {
 }): SafeUsageController {
   const now = options.now ?? Date.now;
   const jitterMs = options.jitterMs ?? (() => Math.floor(Math.random() * MAX_JITTER_MS));
+  const waitForSettings = options.waitForSettings ?? (() => Promise.resolve());
   const cacheFile = options.cacheFilePath ?? defaultCacheFilePath();
 
   let memoryCache: {
@@ -188,28 +190,30 @@ export function createSafeAntigravityUsageController(options: {
     expiresAtMs: number;
     report: UsageReport;
   } | null = null;
-  let diskCacheLoaded = false;
+  let diskCachePromise: Promise<void> | null = null;
   let inFlight: Promise<UsageReport> | null = null;
   let lastTurnSignalMs = 0;
 
-  async function loadDiskCacheOnce(): Promise<void> {
-    if (diskCacheLoaded) return;
-    diskCacheLoaded = true;
-    try {
-      const raw = await readFile(cacheFile, "utf8");
-      const parsed = PersistedUsageCacheSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) return;
-      const rep = parsed.data.report as UsageReport;
-      if (rep && typeof rep === "object" && "status" in rep) {
-        memoryCache = {
-          fetchedAtMs: parsed.data.fetchedAtMs,
-          expiresAtMs: parsed.data.expiresAtMs,
-          report: rep,
-        };
+  function loadDiskCacheOnce(): Promise<void> {
+    if (diskCachePromise) return diskCachePromise;
+    diskCachePromise = (async () => {
+      try {
+        const raw = await readFile(cacheFile, "utf8");
+        const parsed = PersistedUsageCacheSchema.safeParse(JSON.parse(raw));
+        if (!parsed.success) return;
+        const rep = parsed.data.report as UsageReport;
+        if (rep && typeof rep === "object" && "status" in rep && !memoryCache) {
+          memoryCache = {
+            fetchedAtMs: parsed.data.fetchedAtMs,
+            expiresAtMs: parsed.data.expiresAtMs,
+            report: rep,
+          };
+        }
+      } catch {
+        // No disk cache yet.
       }
-    } catch {
-      // No disk cache yet.
-    }
+    })();
+    return diskCachePromise;
   }
 
   async function saveDiskCache(entry: {
@@ -331,9 +335,10 @@ export function createSafeAntigravityUsageController(options: {
   return {
     notifyTurnCompleted() {
       lastTurnSignalMs = now();
-      if (!options.getSettings().enableUsageSource) return;
-      // Warm cache gently in background ONLY if post-turn cooldown (5m) has already elapsed.
+      // Warm cache gently in background ONLY after settings load and post-turn cooldown (5m) elapses.
       void (async () => {
+        await waitForSettings();
+        if (!options.getSettings().enableUsageSource) return;
         await loadDiskCacheOnce();
         const currentMs = now();
         if (!memoryCache || currentMs - memoryCache.fetchedAtMs >= POST_TURN_COOLDOWN_MS) {
@@ -350,6 +355,7 @@ export function createSafeAntigravityUsageController(options: {
       input: UsageInputSchema,
 
       async discover(scope: UsageScope): Promise<UsageAccount[]> {
+        await waitForSettings();
         if (!options.getSettings().enableUsageSource) return [];
         if (scope.kind !== "global") return [];
         if (!(await checkBinary())) return [];
@@ -364,6 +370,13 @@ export function createSafeAntigravityUsageController(options: {
       },
 
       async fetch(input: unknown): Promise<UsageReport> {
+        await waitForSettings();
+        if (!options.getSettings().enableUsageSource) {
+          return unavailable({
+            kind: "no_quota",
+            detail: "Antigravity quota reporting is disabled in Antigravity Pro settings.",
+          });
+        }
         if (!UsageInputSchema.safeParse(input).success) {
           return { status: "error", error: "Invalid Antigravity usage account input." };
         }

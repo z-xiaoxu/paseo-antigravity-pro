@@ -104,6 +104,10 @@ export class AgyAcpRpcProcess {
     });
   }
 
+  notify(method: string, params: unknown): void {
+    this.writeRaw({ jsonrpc: "2.0", method, params });
+  }
+
   async drainNotifications(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await this.notificationChain;
@@ -136,6 +140,8 @@ export class AgyAcpRpcProcess {
   }
 
   private bindStreams(): void {
+    this.child.stdin?.on("error", () => undefined);
+
     if (this.child.stderr) {
       this.child.stderr.setEncoding("utf8");
       this.child.stderr.on("data", (chunk: string) => {
@@ -235,8 +241,10 @@ export class AgyAcpRpcProcess {
   }
 
   private writeRaw(payload: Record<string, unknown>): void {
-    if (!this.isUsable() || !this.child.stdin) return;
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    if (!this.isUsable() || !this.child.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      return;
+    }
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`, () => undefined);
   }
 
   private rejectAllPending(error: Error): void {

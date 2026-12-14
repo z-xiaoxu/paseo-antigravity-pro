@@ -82,6 +82,8 @@ function extractUuidFromPersistenceString(raw: string | undefined): string | nul
   return uuidMatch?.[1] ?? null;
 }
 
+const SAFE_ID_REGEX = /^[A-Za-z0-9._-]+$/;
+
 /**
  * Resolves the native Antigravity `conversationId` (UUID under `~/.gemini/antigravity-cli/brain/`)
  * for any Paseo agent ID — works for both `antigravity-pro` and built-in `antigravity` agents.
@@ -90,19 +92,25 @@ export async function resolveAgentConversationId(agentId: string): Promise<{
   conversationId: string | null;
   cwd: string | null;
 }> {
+  if (!SAFE_ID_REGEX.test(agentId) || agentId.includes("..")) {
+    return { conversationId: null, cwd: null };
+  }
+
   const direct = byBoundarySession.get(agentId);
   if (direct) {
     return { conversationId: direct.nativeSessionId, cwd: direct.cwd };
   }
 
   const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
-  const agentsRoot = path.join(paseoHome, "agents");
+  const agentsRoot = path.resolve(paseoHome, "agents");
 
   try {
     const workspaceDirs = await readdir(agentsRoot, { withFileTypes: true });
     for (const entry of workspaceDirs) {
       if (!entry.isDirectory()) continue;
-      const candidateFile = path.join(agentsRoot, entry.name, `${agentId}.json`);
+      const candidateFile = path.resolve(agentsRoot, entry.name, `${agentId}.json`);
+      const rel = path.relative(agentsRoot, candidateFile);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
       try {
         const raw = await readFile(candidateFile, "utf8");
         const parsed = SavedAgentPersistenceSchema.safeParse(JSON.parse(raw));

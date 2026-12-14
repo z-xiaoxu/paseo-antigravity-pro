@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -129,6 +129,39 @@ describe("Safe dynamic quota usage source (anti-risk-control)", () => {
       currentNow = 1_000_000 + 5 * 60_000 + 10_000;
       await controller2.registration.fetch({ login: "default" });
       expect(cliCalls).toBe(2);
+
+      // 5. Concurrent reload calls share loadDiskCacheOnce() without bypassing valid disk cache
+      const controller3 = createSafeAntigravityUsageController({
+        getSettings: () => DEFAULT_SETTINGS,
+        cacheFilePath: cacheFile,
+        now: () => currentNow + 10_000,
+        jitterMs: () => 30_000,
+        checkBinaryInstalled: async () => true,
+        executeCliUsage: async () => {
+          cliCalls += 1;
+          return SAMPLE_USAGE_JSON;
+        },
+      });
+      await Promise.all([
+        controller3.registration.fetch({ login: "default" }),
+        controller3.registration.fetch({ login: "default" }),
+      ]);
+      expect(cliCalls).toBe(2);
+
+      // 6. Disabling enableUsageSource blocks direct fetch() as well as discover()
+      const disabledController = createSafeAntigravityUsageController({
+        getSettings: () => ({ ...DEFAULT_SETTINGS, enableUsageSource: false }),
+        cacheFilePath: cacheFile,
+        now: () => currentNow + 999_999,
+        checkBinaryInstalled: async () => true,
+        executeCliUsage: async () => {
+          cliCalls += 1;
+          return SAMPLE_USAGE_JSON;
+        },
+      });
+      const disabledReport = await disabledController.registration.fetch({ login: "default" });
+      expect(disabledReport.status).toBe("unavailable");
+      expect(cliCalls).toBe(2);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -170,6 +203,28 @@ describe("Per-turn file snapshot rewind store", () => {
       expect(await readFile(fileA, "utf8")).toBe("const a = 0;\n");
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores out-of-workspace paths and symlinks during captureBeforeWrite", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), "agy-pro-snap-bounds-"));
+    const workspace = path.join(parent, "ws");
+    const outsideFile = path.join(parent, "outside.txt");
+    const linkInside = path.join(workspace, "link.txt");
+    try {
+      await writeFile(outsideFile, "do not touch\n", "utf8");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(workspace, { recursive: true });
+      await symlink(outsideFile, linkInside);
+
+      const store = new TurnFileSnapshotStore();
+      await store.captureBeforeWrite(1, outsideFile, workspace);
+      await store.captureBeforeWrite(1, linkInside, workspace);
+      const restored = await store.restoreFromTurn(1);
+      expect(restored).toEqual([]);
+      expect(await readFile(outsideFile, "utf8")).toBe("do not touch\n");
+    } finally {
+      await rm(parent, { recursive: true, force: true });
     }
   });
 });
@@ -286,21 +341,44 @@ describe("Antigravity tool call & brain mapper", () => {
     expect(mcp.displayName).toBe("paseo.list_workspaces");
   });
 
-  it("extracts subagent invocations and child conversationIds from transcript.jsonl", () => {
+  it("extracts subagent invocations and child conversationIds from real agy transcript.jsonl format", () => {
     const parentId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
     const childId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const unrelatedId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
     const jsonl = [
-      `{"tool":"invoke_subagent","args":{"TypeName":"research","Role":"ACP Auditor","Prompt":"Check fork schema"}}`,
-      `{"result":"Launched conversationId=${childId}"}`,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          {
+            name: "invoke_subagent",
+            args: {
+              TypeName: '"research"',
+              Role: '"Provider Code Reviewer"',
+              Prompt: '"Audit provider.ts"',
+            },
+          },
+        ],
+      }),
+      // Unrelated step mentioning "conversation" and another UUID must NOT bind
+      JSON.stringify({
+        type: "USER_INPUT",
+        content: `Previous conversation ${unrelatedId}`,
+      }),
+      JSON.stringify({
+        type: "GENERIC",
+        status: "DONE",
+        content: `Created the following subagent:\n{"conversationId": "${childId}"}`,
+      }),
     ].join("\n");
 
     const parsed = parseSubagentsFromTranscriptJsonl(jsonl, parentId);
     expect(parsed).toHaveLength(1);
     expect(parsed[0]).toEqual({
       conversationId: childId,
-      role: "ACP Auditor",
+      role: "Provider Code Reviewer",
       typeName: "research",
-      promptPreview: "Check fork schema",
+      promptPreview: "Audit provider.ts",
     });
   });
 });

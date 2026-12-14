@@ -150,6 +150,24 @@ export async function resolveAgyRuntime(options: {
   }
   Object.assign(baseEnv, inherited.env, options.launch?.env ?? {}, options.extraEnv ?? {});
 
+  const preferred = options.preferredPath?.trim();
+  if (preferred && path.isAbsolute(preferred)) {
+    const windows = process.platform === "win32";
+    try {
+      const info = await stat(preferred);
+      if (info.isFile()) {
+        await access(preferred, windows ? constants.F_OK : constants.X_OK);
+        return {
+          binary: preferred,
+          prefixArgs: [],
+          env: baseEnv,
+        };
+      }
+    } catch {
+      // Fall through to launch / auto-detection.
+    }
+  }
+
   if (options.launch && path.isAbsolute(options.launch.command)) {
     const acpIdx = options.launch.args.indexOf("acp");
     const prefixArgs = acpIdx === -1 ? [...options.launch.args] : options.launch.args.slice(0, acpIdx);

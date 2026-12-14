@@ -155,7 +155,11 @@ interface PendingPermission {
 interface ActiveTurnState {
   turnId: string;
   cancelling: boolean;
+  wirePromptsInFlight: number;
+  lastStopReason: string;
+  lastError: Error | null;
   settled: Promise<void>;
+  resolveSettled: () => void;
 }
 
 function formatTokenCount(tokens: number): string {
@@ -524,7 +528,7 @@ class AntigravitySessionRuntime {
 
     // Live Turn Steering (`agy 1.5.0+` supports steering a running turn via `session/prompt`)
     if (input.prompt.delivery === "steer" && this.activeTurn && !this.activeTurn.cancelling) {
-      const steerTurnId = this.activeTurn.turnId;
+      const steerTurn = this.activeTurn;
       this.emit({
         type: "timeline.item",
         sessionId: this.boundarySessionId,
@@ -539,14 +543,10 @@ class AntigravitySessionRuntime {
         type: "session.prompt_result",
         sessionId: this.boundarySessionId,
         clientMessageId: input.prompt.clientMessageId,
-        result: { type: "steer", turnId: steerTurnId },
+        result: { type: "steer", turnId: steerTurn.turnId },
       });
-      void this.rpc
-        .request("session/prompt", {
-          sessionId: this.nativeSessionId,
-          prompt: blocks,
-        })
-        .catch(() => undefined);
+      steerTurn.wirePromptsInFlight += 1;
+      this.trackWirePrompt(steerTurn, blocks);
       return;
     }
 
@@ -593,20 +593,45 @@ class AntigravitySessionRuntime {
       state: "started",
     });
 
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+
     const activeTurn: ActiveTurnState = {
       turnId,
       cancelling: false,
-      settled: Promise.resolve(),
+      wirePromptsInFlight: 1,
+      lastStopReason: "end_turn",
+      lastError: null,
+      settled,
+      resolveSettled,
     };
 
-    const settled = this.rpc
+    this.activeTurn = activeTurn;
+    this.trackWirePrompt(activeTurn, blocks);
+  }
+
+  private trackWirePrompt(activeTurn: ActiveTurnState, blocks: Array<Record<string, unknown>>): void {
+    const rpc = this.rpc;
+    const nativeSessionId = this.nativeSessionId;
+    if (!rpc || !nativeSessionId) {
+      activeTurn.lastError = new Error("Antigravity session is not open");
+      activeTurn.wirePromptsInFlight -= 1;
+      if (activeTurn.wirePromptsInFlight === 0) {
+        this.finalizeTurn(activeTurn);
+      }
+      return;
+    }
+
+    void rpc
       .request<Record<string, unknown>>("session/prompt", {
-        sessionId: this.nativeSessionId,
+        sessionId: nativeSessionId,
         prompt: blocks,
       })
       .then(
         async (resp) => {
-          await this.rpc?.drainNotifications();
+          await rpc.drainNotifications();
           if (resp && typeof resp.usage === "object" && resp.usage !== null) {
             const u = resp.usage as Record<string, unknown>;
             const inTok = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
@@ -623,49 +648,65 @@ class AntigravitySessionRuntime {
             this.emit({
               type: "session.usage",
               sessionId: this.boundarySessionId,
-              turnId,
+              turnId: activeTurn.turnId,
               usage: this.lastUsage,
             });
           }
 
           const stopReason = typeof resp?.stopReason === "string" ? resp.stopReason : "end_turn";
-          const finalState = stopReason === "cancelled" ? "canceled" : "completed";
-          this.closeDanglingToolItems(finalState);
-
-          const turnMetrics = this.buildTurnFooterMetrics();
-          this.emit({
-            type: "session.turn",
-            sessionId: this.boundarySessionId,
-            turnId,
-            state: finalState,
-            ...(finalState === "completed" && turnMetrics.length > 0 ? { metrics: turnMetrics } : {}),
-          });
-          this.publishSessionMetrics();
-          if (finalState === "completed") {
-            markAntigravityTurnCompleted();
-            this.onTurnDone?.();
+          if (stopReason !== "cancelled" || activeTurn.cancelling) {
+            activeTurn.lastStopReason = stopReason;
           }
         },
         async (err) => {
-          await this.rpc?.drainNotifications();
-          this.closeDanglingToolItems("failed");
-          this.emit({
-            type: "session.turn",
-            sessionId: this.boundarySessionId,
-            turnId,
-            state: activeTurn.cancelling ? "canceled" : "failed",
-            error: { message: err instanceof Error ? err.message : String(err) },
-          });
+          await rpc.drainNotifications();
+          activeTurn.lastError = err instanceof Error ? err : new Error(String(err));
         },
-      );
+      )
+      .finally(() => {
+        activeTurn.wirePromptsInFlight -= 1;
+        if (activeTurn.wirePromptsInFlight === 0) {
+          this.finalizeTurn(activeTurn);
+        }
+      });
+  }
 
-    activeTurn.settled = settled;
-    this.activeTurn = activeTurn;
-    void settled.finally(() => {
-      if (this.activeTurn?.turnId === turnId) {
-        this.activeTurn = null;
-      }
+  private finalizeTurn(activeTurn: ActiveTurnState): void {
+    if (this.activeTurn?.turnId === activeTurn.turnId) {
+      this.activeTurn = null;
+    }
+
+    if (activeTurn.lastError) {
+      this.closeDanglingToolItems(activeTurn.cancelling ? "canceled" : "failed");
+      this.emit({
+        type: "session.turn",
+        sessionId: this.boundarySessionId,
+        turnId: activeTurn.turnId,
+        state: activeTurn.cancelling ? "canceled" : "failed",
+        error: { message: activeTurn.lastError.message },
+      });
+      activeTurn.resolveSettled();
+      return;
+    }
+
+    const finalState =
+      activeTurn.cancelling || activeTurn.lastStopReason === "cancelled" ? "canceled" : "completed";
+    this.closeDanglingToolItems(finalState);
+
+    const turnMetrics = this.buildTurnFooterMetrics();
+    this.emit({
+      type: "session.turn",
+      sessionId: this.boundarySessionId,
+      turnId: activeTurn.turnId,
+      state: finalState,
+      ...(finalState === "completed" && turnMetrics.length > 0 ? { metrics: turnMetrics } : {}),
     });
+    this.publishSessionMetrics();
+    if (finalState === "completed") {
+      markAntigravityTurnCompleted();
+      this.onTurnDone?.();
+    }
+    activeTurn.resolveSettled();
   }
 
   async interrupt(): Promise<void> {

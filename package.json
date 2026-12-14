@@ -1,7 +1,7 @@
 {
   "name": "paseo-antigravity-pro",
   "version": "0.1.0",
-  "description": "Direct Antigravity CLI provider plugin for Paseo with per-turn conversation and file rewind, live steering, elicitation forms, artifact and subagent panels, context metrics, and read-only quota reporting.",
+  "description": "Direct Antigravity CLI provider plugin for Paseo with per-turn conversation and file rewind, live steering, structured tool and question cards, artifact and subagent panels, context metrics, and read-only quota reporting.",
   "type": "module",
   "license": "MIT",
   "author": "z-xiaoxu (https://github.com/z-xiaoxu)",

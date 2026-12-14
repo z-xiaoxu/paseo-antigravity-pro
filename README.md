@@ -9,7 +9,7 @@
 - **Direct `agy acp` JSON-RPC Provider (`antigravity-pro`)**:
   - **3-Scope Per-Turn Rewind**: Roll back conversation only (`session/fork` with `_meta.jetbrains.air.fork`), files only (pre-edit file snapshots), or both together without touching Git staging state.
   - **Live Turn Steering (`prompt.steer`)**: Send follow-up guidance while a turn is actively running.
-  - **Elicitation & Plan Approval**: Maps `ask_question` elicitation forms and `ArtifactMetadata.RequestFeedback` plans into Paseo interactive cards, and surfaces `_meta.antigravity.autoReview` escalation reasons.
+  - **Question & Plan Approval**: Maps `ask_question` prompts and `ArtifactMetadata.RequestFeedback` plans into Paseo interactive cards, and surfaces `_meta.antigravity.autoReview` escalation reasons.
   - **Structured Tool Mapping**: Native diff cards for `edit_file` / `write_file`, Todo checklists for `update_steps`, and subagent cards for `invoke_subagent`.
   - **Context & Token Telemetry**: Per-turn input/output token footers, 1M context window utilization metrics, and subscription tier display.
   - **Composer Controls**: Per-session `--sandbox` and eager MCP schema loading toggles, plus on-demand `agy update` support.

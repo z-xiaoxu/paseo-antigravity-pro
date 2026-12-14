@@ -412,39 +412,46 @@ class AntigravitySessionRuntime {
 
     await this.spawnAndInitialize(input.config);
 
-    const savedNativeId = decodeSavedSessionId(input.persistence);
-    const meta = this.buildAntigravitySessionMeta(input.config.systemPrompt, settings);
+    try {
+      const savedNativeId = decodeSavedSessionId(input.persistence);
+      const meta = this.buildAntigravitySessionMeta(input.config.systemPrompt, settings);
 
-    let sessionResp: Record<string, unknown>;
-    if (savedNativeId) {
-      this.nativeSessionId = savedNativeId;
-      this.replayMode = input.history === "replay" ? "replay" : "skip";
-      this.lastReplayEventAt = performance.now();
-      sessionResp = await this.rpc!.request<Record<string, unknown>>("session/load", {
-        sessionId: savedNativeId,
-        cwd: input.config.cwd,
-        mcpServers: this.acpMcpServers,
-        ...(meta ? { _meta: meta } : {}),
-      });
-      await this.rpc!.drainNotifications();
-      if (this.replayMode === "replay") {
-        await this.waitForReplayQuietPeriod(220);
+      let sessionResp: Record<string, unknown>;
+      if (savedNativeId) {
+        this.nativeSessionId = savedNativeId;
+        this.replayMode = input.history === "replay" ? "replay" : "skip";
+        this.lastReplayEventAt = performance.now();
+        sessionResp = await this.rpc!.request<Record<string, unknown>>("session/load", {
+          sessionId: savedNativeId,
+          cwd: input.config.cwd,
+          mcpServers: this.acpMcpServers,
+          ...(meta ? { _meta: meta } : {}),
+        });
+        await this.rpc!.drainNotifications();
+        if (this.replayMode === "replay") {
+          await this.waitForReplayQuietPeriod(220);
+        }
+        this.replayMode = null;
+      } else {
+        sessionResp = await this.rpc!.request<Record<string, unknown>>("session/new", {
+          cwd: input.config.cwd,
+          mcpServers: this.acpMcpServers,
+          ...(meta ? { _meta: meta } : {}),
+        });
+        this.nativeSessionId = String(sessionResp.sessionId);
       }
+
+      this.configOptions = parseConfigOptions(sessionResp.configOptions);
+      this.extractTierMetadata(sessionResp._meta);
+      trackNativeAntigravitySession(this.boundarySessionId, this.nativeSessionId, input.config.cwd);
+
+      await this.applyInitialSessionConfig(input.config);
+    } catch (err) {
       this.replayMode = null;
-    } else {
-      sessionResp = await this.rpc!.request<Record<string, unknown>>("session/new", {
-        cwd: input.config.cwd,
-        mcpServers: this.acpMcpServers,
-        ...(meta ? { _meta: meta } : {}),
-      });
-      this.nativeSessionId = String(sessionResp.sessionId);
+      await this.rpc?.close().catch(() => undefined);
+      this.rpc = null;
+      throw err;
     }
-
-    this.configOptions = parseConfigOptions(sessionResp.configOptions);
-    this.extractTierMetadata(sessionResp._meta);
-    trackNativeAntigravitySession(this.boundarySessionId, this.nativeSessionId, input.config.cwd);
-
-    await this.applyInitialSessionConfig(input.config);
 
     this.emit({
       type: "session.opened",
@@ -509,7 +516,7 @@ class AntigravitySessionRuntime {
   }
 
   async prompt(input: Extract<ProviderInput, { type: "session.prompt" }>): Promise<void> {
-    if (this.closed || !this.rpc || !this.nativeSessionId) {
+    if (this.closed || !this.rpc || !this.rpc.isUsable() || !this.nativeSessionId) {
       throw new Error("Antigravity session is not open");
     }
 
@@ -821,6 +828,7 @@ class AntigravitySessionRuntime {
         onRequest: (method, params) => this.handleServerRequest(method, params),
         onClose: (err) => {
           if (this.closed) return;
+          this.rpc = null;
           this.cancelPendingPermissions();
           this.emit({
             type: "session.runtime_failed",
@@ -831,18 +839,21 @@ class AntigravitySessionRuntime {
       },
     });
 
-    await this.rpc.request(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: true, writeTextFile: true },
-          terminal: true,
+    try {
+      await this.rpc.request(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: this.clientInfo,
         },
-        clientInfo: this.clientInfo,
-      },
-      15_000,
-    );
+        15_000,
+      );
+    } catch (err) {
+      await this.rpc.close().catch(() => undefined);
+      this.rpc = null;
+      throw err;
+    }
   }
 
   private async restartBackendKeepingSession(): Promise<void> {

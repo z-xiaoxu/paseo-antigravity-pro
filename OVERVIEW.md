@@ -20,7 +20,7 @@ If you previously enabled another Antigravity quota plugin, disable it so Paseo 
 
 - Conversation, file, and combined per-turn rewind using `session/fork` (`_meta.jetbrains.air.fork`) together with local pre-edit file snapshots.
 - Live turn steering (`prompt.steer`) while a turn is running, plus composer toggles for `--sandbox` and eager MCP schema loading.
-- Structured timeline mapping for file diffs (`edit_file` and `write_file`), step checklists (`update_steps`), subagent calls (`invoke_subagent`), elicitation forms (`ask_question`), and plan feedback metadata.
+- Structured timeline mapping for file diffs (`edit_file` and `write_file`), step checklists (`update_steps`), subagent calls (`invoke_subagent`), interactive question cards (`ask_question`), and plan feedback metadata.
 - Per-turn input/output token footers, context window utilization metrics, and subscription tier display.
 - Agent panels (`AGY Artifacts` with review feedback and `Approve & Proceed` actions, and `AGY Subagents`) plus a `/artifact` slash command, backed by read-only inspection of `~/.gemini/antigravity-cli/brain/` for both `antigravity-pro` and built-in `antigravity` sessions.
 - Data access and network destinations: prompts, attached images, workspace context, and tool results are sent to Google Antigravity through the local `agy acp` process under your signed-in `agy` account. Quota checks execute `agy -p /usage --output-format json` via the same CLI. The plugin never reads OAuth token files directly and never calls undocumented Google endpoints.

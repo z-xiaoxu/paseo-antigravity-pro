@@ -1,11 +1,11 @@
 {
   "id": "paseo-antigravity-pro",
   "name": "Antigravity Pro",
-  "description": "Direct Antigravity CLI provider plugin for Paseo with per-turn conversation and file rewind, live steering, elicitation forms, artifact and subagent panels, context metrics, and read-only quota reporting.",
+  "description": "Direct Antigravity CLI provider plugin for Paseo with per-turn conversation and file rewind, live steering, structured tool and question cards, artifact and subagent panels, context metrics, and read-only quota reporting.",
   "translations": {
     "zh-CN": {
       "name": "Antigravity Pro",
-      "description": "面向 Paseo 的 Antigravity CLI 原生直连 Provider 插件，支持按轮次对话与文件回滚、运行中实时插话、表单提问、Artifacts 与 Subagents 侧边栏面板、上下文指标及只读额度监控。"
+      "description": "面向 Paseo 的 Antigravity CLI 原生直连 Provider 插件，支持按轮次对话与文件回滚、运行中实时插话、结构化工具与提问卡片、Artifacts 与 Subagents 侧边栏面板、上下文指标及只读额度监控。"
     }
   },
   "icon": "assets/icon.png",

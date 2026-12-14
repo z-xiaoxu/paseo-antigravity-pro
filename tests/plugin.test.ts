@@ -3,6 +3,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseSubagentsFromTranscriptJsonl } from "../server/brain.js";
+import {
+  buildElicitationResponseContent,
+  parseElicitationFormRequest,
+} from "../server/elicitation.js";
 import { TurnFileSnapshotStore } from "../server/file-snapshots.js";
 import { mapAntigravityToolCall } from "../server/tool-mapper.js";
 import { createSafeAntigravityUsageController, parseAgyUsageJson } from "../server/usage.js";
@@ -382,6 +386,145 @@ describe("Antigravity tool call & brain mapper", () => {
       role: "Provider Code Reviewer",
       typeName: "research",
       promptPreview: "Audit provider.ts",
+    });
+  });
+});
+
+describe("ACP elicitation/create <-> Paseo QuestionFormCard bridge", () => {
+  const SAMPLE_AGY_ELICITATION = {
+    sessionId: "sess-1",
+    toolCallId: "call_123",
+    mode: "form",
+    message: "The agent has 2 questions.",
+    requestedSchema: {
+      type: "object",
+      properties: {
+        // Deliberately unsorted like Go maps (q10 before q2) to verify numeric ordering
+        q1: {
+          type: "string",
+          title: "Pick a Blender Skill?",
+          oneOf: [
+            { const: "1", title: "(Recommended) Core pack, CLI + MCP" },
+            { const: "2", title: "Full 28 modules" },
+          ],
+        },
+        q1_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Pick a Blender Skill?",
+        },
+        q10: {
+          type: "string",
+          title: "Notes",
+        },
+        q2: {
+          type: "array",
+          title: "Where to install?",
+          items: {
+            anyOf: [
+              { const: "1", title: "Install to ~/.agents/skills, symlink ~/.gemini" },
+              { const: "2", title: "Sync to ~/.claude/skills" },
+              { const: "3", title: "Install Blender binary" },
+            ],
+          },
+        },
+        q2_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Where to install?",
+        },
+      },
+    },
+  };
+
+  it("pairs qN + qN_other fields, sorts qN numerically, and handles comma-containing labels + custom Other", () => {
+    const form = parseElicitationFormRequest(SAMPLE_AGY_ELICITATION);
+    expect(form).not.toBeNull();
+    expect(form!.callId).toBe("call_123");
+    expect(form!.fields.map((f) => f.key)).toEqual(["q1", "q2", "q10"]);
+    expect(form!.fields[0]?.allowOther).toBe(true);
+    expect(form!.fields[0]?.multiSelect).toBe(false);
+    expect(form!.fields[1]?.allowOther).toBe(true);
+    expect(form!.fields[1]?.multiSelect).toBe(true);
+    expect(form!.fields[2]?.options).toEqual([]);
+    expect(form!.fields[2]?.allowEmpty).toBe(true);
+
+    // 1. Standard option + multi-select containing commas + trailing custom Other text
+    const accepted = buildElicitationResponseContent(form!, {
+      behavior: "allow",
+      updatedInput: {
+        answers: {
+          "Pick a Blender Skill?": "(Recommended) Core pack, CLI + MCP",
+          "Where to install?":
+            "Install to ~/.agents/skills, symlink ~/.gemini, Install Blender binary, also ~/.codex",
+          Notes: "keep it minimal",
+        },
+      },
+    });
+    expect(accepted).toEqual({
+      action: "accept",
+      content: {
+        q1: "1",
+        q2: ["1", "3"],
+        q2_other: "also ~/.codex",
+        q10: "keep it minimal",
+      },
+    });
+
+    // 2. Single-select custom "Other" text routes to q1_other (without setting q1)
+    const customSingle = buildElicitationResponseContent(form!, {
+      behavior: "allow",
+      updatedInput: {
+        answers: {
+          "Pick a Blender Skill?": "https://github.com/my/custom-blender-skill",
+          "Where to install?": "Sync to ~/.claude/skills",
+        },
+      },
+    });
+    expect(customSingle).toEqual({
+      action: "accept",
+      content: {
+        q1_other: "https://github.com/my/custom-blender-skill",
+        q2: ["2"],
+      },
+    });
+
+    // 3. Dismiss maps to ACP decline
+    expect(buildElicitationResponseContent(form!, { behavior: "deny", message: "Dismissed" })).toEqual({
+      action: "decline",
+    });
+  });
+
+  it("declines non-form modes and supports generic MCP boolean/integer/enum schemas", () => {
+    expect(parseElicitationFormRequest({ mode: "url", url: "https://example.com" })).toBeNull();
+
+    const form = parseElicitationFormRequest({
+      mode: "form",
+      message: "Configure deployment",
+      requestedSchema: {
+        type: "object",
+        required: ["port"],
+        properties: {
+          confirm: { type: "boolean", title: "Proceed?" },
+          port: { type: "integer", title: "Port" },
+          env: { type: "string", title: "Target", enum: ["staging", "prod"] },
+        },
+      },
+    });
+    expect(form).not.toBeNull();
+    const res = buildElicitationResponseContent(form!, {
+      behavior: "allow",
+      updatedInput: {
+        answers: {
+          "Proceed?": "Yes",
+          Port: "8080",
+          Target: "prod",
+        },
+      },
+    });
+    expect(res).toEqual({
+      action: "accept",
+      content: { confirm: true, port: 8080, env: "prod" },
     });
   });
 });

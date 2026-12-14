@@ -47,6 +47,11 @@ import {
   resolveAgyRuntime,
   resolveDefaultAgyCommandSync,
 } from "./agy-binary.js";
+import {
+  buildElicitationResponseContent,
+  parseElicitationFormRequest,
+  type ParsedElicitationForm,
+} from "./elicitation.js";
 import { TurnFileSnapshotStore } from "./file-snapshots.js";
 import {
   markAntigravityTurnCompleted,
@@ -146,12 +151,21 @@ interface AcpPermissionOption {
   kind: string;
 }
 
-interface PendingPermission {
-  turnId?: string;
-  callId: string;
-  options: AcpPermissionOption[];
-  resolve: (result: unknown) => void;
-}
+type PendingPermission =
+  | {
+      kind: "tool_permission";
+      turnId?: string;
+      callId: string;
+      options: AcpPermissionOption[];
+      resolve: (result: unknown) => void;
+    }
+  | {
+      kind: "elicitation";
+      turnId?: string;
+      callId?: string;
+      form: ParsedElicitationForm;
+      resolve: (result: unknown) => void;
+    };
 
 interface ActiveTurnState {
   turnId: string;
@@ -386,6 +400,7 @@ class AntigravitySessionRuntime {
   private readonly toolSnapshots = new Map<string, RawAcpToolSnapshot>();
   private readonly fileSnapshots = new TurnFileSnapshotStore();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private permissionSeq = 0;
   private activeTurn: ActiveTurnState | null = null;
   private mcpServerNames: string[] = [];
   private acpMcpServers: Array<Record<string, unknown>> = [];
@@ -767,6 +782,16 @@ class AntigravitySessionRuntime {
     if (!pending) return;
     this.pendingPermissions.delete(permissionId);
 
+    if (pending.kind === "elicitation") {
+      pending.resolve(buildElicitationResponseContent(pending.form, response));
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.boundarySessionId,
+        permissionId,
+      });
+      return;
+    }
+
     let selected: AcpPermissionOption | undefined;
     if (response.selectedActionId) {
       selected = pending.options.find((o) => o.optionId === response.selectedActionId);
@@ -952,7 +977,11 @@ class AntigravitySessionRuntime {
         "initialize",
         {
           protocolVersion: 1,
-          clientCapabilities: {},
+          clientCapabilities: {
+            elicitation: {
+              form: {},
+            },
+          },
           clientInfo: this.clientInfo,
         },
         15_000,
@@ -1165,6 +1194,9 @@ class AntigravitySessionRuntime {
   }
 
   private async handleServerRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === "elicitation/create") {
+      return this.handleElicitationRequest(params);
+    }
     if (method !== "session/request_permission") {
       throw new Error(`Unsupported ACP client callback: ${method}`);
     }
@@ -1225,10 +1257,11 @@ class AntigravitySessionRuntime {
       }
     }
 
-    const permissionId = `permission:${callId}:${Date.now()}`;
+    const permissionId = `permission:${callId}:${++this.permissionSeq}`;
 
     return new Promise((resolve) => {
       this.pendingPermissions.set(permissionId, {
+        kind: "tool_permission",
         turnId: this.activeTurn?.turnId,
         callId,
         options,
@@ -1255,6 +1288,41 @@ class AntigravitySessionRuntime {
             behavior: opt.kind.startsWith("allow") ? ("allow" as const) : ("deny" as const),
             variant: opt.kind === "allow_once" ? ("primary" as const) : undefined,
           })),
+        },
+      });
+    });
+  }
+
+  private async handleElicitationRequest(params: unknown): Promise<unknown> {
+    if (this.closed || this.activeTurn?.cancelling) {
+      return { action: "cancel" };
+    }
+
+    const form = parseElicitationFormRequest(params);
+    if (!form) {
+      return { action: "decline" };
+    }
+
+    const permissionId = `elicit:${form.callId ?? "form"}:${++this.permissionSeq}`;
+    return new Promise((resolve) => {
+      this.pendingPermissions.set(permissionId, {
+        kind: "elicitation",
+        turnId: this.activeTurn?.turnId,
+        callId: form.callId,
+        form,
+        resolve,
+      });
+
+      this.emit({
+        type: "session.permission",
+        sessionId: this.boundarySessionId,
+        request: {
+          id: permissionId,
+          name: "ask_question",
+          kind: "question",
+          title: form.fields.length === 1 ? "Question" : "Questions",
+          description: form.message || undefined,
+          input: { questions: form.paseoQuestions },
         },
       });
     });
@@ -1443,7 +1511,13 @@ class AntigravitySessionRuntime {
       title: typeof raw.title === "string" ? raw.title : prev?.title ?? (typeof raw.name === "string" ? raw.name : "tool"),
       kind: typeof raw.kind === "string" ? raw.kind : prev?.kind,
       status,
-      input: (raw.rawInput !== undefined ? raw.rawInput : prev?.input ?? null) as JsonValue,
+      input: (
+        raw.rawInput !== undefined
+          ? raw.rawInput
+          : raw.args !== undefined
+            ? raw.args
+            : prev?.input ?? null
+      ) as JsonValue,
       output: (raw.rawOutput !== undefined ? raw.rawOutput : prev?.output ?? null) as JsonValue,
       content: (raw.content !== undefined ? raw.content : prev?.content) as JsonValue | undefined,
       locations: rawLocations ?? prev?.locations ?? [],
@@ -1707,7 +1781,11 @@ class AntigravitySessionRuntime {
 
   private cancelPendingPermissions(): void {
     for (const [permissionId, pending] of this.pendingPermissions) {
-      pending.resolve({ outcome: { outcome: "cancelled" } });
+      pending.resolve(
+        pending.kind === "elicitation"
+          ? { action: "cancel" }
+          : { outcome: { outcome: "cancelled" } },
+      );
       this.emit({
         type: "session.permission_resolved",
         sessionId: this.boundarySessionId,
@@ -1721,7 +1799,11 @@ class AntigravitySessionRuntime {
     for (const [permissionId, pending] of this.pendingPermissions) {
       if (pending.callId !== callId) continue;
       this.pendingPermissions.delete(permissionId);
-      pending.resolve({ outcome: { outcome: "cancelled" } });
+      pending.resolve(
+        pending.kind === "elicitation"
+          ? { action: "cancel" }
+          : { outcome: { outcome: "cancelled" } },
+      );
       this.emit({
         type: "session.permission_resolved",
         sessionId: this.boundarySessionId,

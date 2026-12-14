@@ -66,8 +66,11 @@ describe("Safe dynamic quota usage source (anti-risk-control)", () => {
     if (report.status === "available") {
       expect(report.windows).toHaveLength(3);
       expect(report.windows[0]?.id).toBe("gemini-5h");
+      expect(report.windows[0]?.shortLabel).toBe("G 5h");
       expect(report.windows[0]?.usedPct).toBeCloseTo(25, 1);
       expect(report.windows[2]?.label).toContain("Claude & GPT");
+      expect(report.windows[2]?.shortLabel).toBe("C 5h");
+      expect(report.windows.filter((w) => w.summary)).toHaveLength(2);
     }
   });
 

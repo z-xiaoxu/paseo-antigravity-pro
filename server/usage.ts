@@ -72,16 +72,24 @@ const PERIOD_MAP = new Map([
   ["weekly", { label: "Weekly", shortLabel: "wk", seconds: 7 * 24 * 60 * 60, order: 1 }],
 ]);
 
-function classifyGroup(group: z.infer<typeof QuotaGroupSchema>): { name: string; order: number } {
+function classifyGroup(group: z.infer<typeof QuotaGroupSchema>): {
+  name: string;
+  shortPrefix: string;
+  order: number;
+} {
   const ids = group.buckets.map((b) => b.id);
-  if (ids.some((id) => /^gemini-(5h|weekly)$/.test(id))) return { name: "Gemini", order: 0 };
-  if (ids.some((id) => /^3p-(5h|weekly)$/.test(id))) return { name: "Claude & GPT", order: 1 };
+  if (ids.some((id) => /^gemini-(5h|weekly)$/.test(id))) {
+    return { name: "Gemini", shortPrefix: "G", order: 0 };
+  }
+  if (ids.some((id) => /^3p-(5h|weekly)$/.test(id))) {
+    return { name: "Claude & GPT", shortPrefix: "C", order: 1 };
+  }
   const combined = `${group.name} ${ids.join(" ")}`;
-  if (/\bneon\b/i.test(combined)) return { name: "Neon", order: 2 };
-  if (/\bargon\b/i.test(combined)) return { name: "Argon", order: 3 };
-  if (/\bcarbon\b/i.test(combined)) return { name: "Carbon", order: 4 };
-  if (/\bhydrogen\b/i.test(combined)) return { name: "Hydrogen", order: 5 };
-  return { name: group.name, order: 6 };
+  if (/\bneon\b/i.test(combined)) return { name: "Neon", shortPrefix: "N", order: 2 };
+  if (/\bargon\b/i.test(combined)) return { name: "Argon", shortPrefix: "A", order: 3 };
+  if (/\bcarbon\b/i.test(combined)) return { name: "Carbon", shortPrefix: "Cb", order: 4 };
+  if (/\bhydrogen\b/i.test(combined)) return { name: "Hydrogen", shortPrefix: "H", order: 5 };
+  return { name: group.name, shortPrefix: group.name.slice(0, 3), order: 6 };
 }
 
 function classifyPeriod(bucket: z.infer<typeof QuotaBucketSchema>) {
@@ -113,8 +121,10 @@ export function parseAgyUsageJson(stdout: string, observedAtIso = new Date().toI
     .sort((a, b) => a.order - b.order);
 
   const windows = new Map<string, UsageWindow>();
-  for (const { group, name } of sortedGroups) {
-    const shortGroup = name.slice(0, 14);
+  const multiGroup = sortedGroups.length > 1;
+  let summaryCount = 0;
+
+  for (const { group, name, shortPrefix } of sortedGroups) {
     const sortedBuckets = group.buckets
       .map((bucket) => ({ bucket, period: classifyPeriod(bucket) }))
       .sort((a, b) => (a.period?.order ?? 2) - (b.period?.order ?? 2));
@@ -124,13 +134,22 @@ export function parseAgyUsageJson(stdout: string, observedAtIso = new Date().toI
       const usedPct =
         bucket.remaining_fraction == null ? null : Math.max(0, Math.min(100, (1 - bucket.remaining_fraction) * 100));
       const resetMs = Date.parse(bucket.reset_time ?? "");
+      // Keep default sidebar summary to at most 2 compact windows so Paseo's
+      // `choosePinnedUsageLayout` has room to render horizontal progress meters.
+      const includeInSummary = usedPct !== null && summaryCount < 2;
+      if (includeInSummary) summaryCount += 1;
+      const shortLabel = period
+        ? multiGroup
+          ? `${shortPrefix} ${period.shortLabel}`
+          : period.shortLabel
+        : shortPrefix;
       windows.set(
         bucket.id,
         windowFromUsedPct({
           id: bucket.id,
           label: `${name} · ${period?.label ?? bucket.name}`,
-          shortLabel: period ? `${shortGroup} ${period.shortLabel}` : shortGroup,
-          summary: true,
+          shortLabel,
+          summary: includeInSummary,
           utilizationPct: usedPct,
           resetsAt: resetMs > 0 ? new Date(resetMs).toISOString() : null,
           ...(period ? { durationSeconds: period.seconds } : {}),
